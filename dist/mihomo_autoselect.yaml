@@ -1,0 +1,21 @@
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: info
+proxy-groups:
+  - name: AUTO-ALL
+    type: url-test
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    tolerance: 80
+  - name: AUTO-EUROPE
+    type: url-test
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    tolerance: 80
+  - name: AUTO-ASIA
+    type: url-test
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    tolerance: 80
+# Extracted URIs count: 475
