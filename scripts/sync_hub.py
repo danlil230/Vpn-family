@@ -390,4 +390,4 @@ def update_traffic(
         "last_run_generated_mb": generated_mb,
         "cumulative_generated_mb": round(prev_gen_mb + generated_mb, 4),
         "external_traffic_mb": round(manual_mb, 2),
-        "total_tracked_mb": round(prev_gen_mb + generated
+        "total_tracked_mb": round(prev_gen_mb + generated_mb + manual_mb, 2),
