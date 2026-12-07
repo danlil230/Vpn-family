@@ -1,1 +1,37 @@
+name: Auto Select Configs & Traffic Log
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-commit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run config selector and traffic counter
+        run: python scripts/sync_hub.py
+
+      - name: Commit and push updates
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add dist/ stats/
+          if git diff --staged --quiet; then
+            echo "Изменений нет, коммит не требуется."
+          else
+            git commit -m "chore: auto-select configs and update traffic stats"
+            git push
+          fi
 
