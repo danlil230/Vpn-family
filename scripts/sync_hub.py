@@ -3,8 +3,10 @@ import hashlib
 import json
 import re
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -34,9 +36,9 @@ CONFIG_URI_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Максимально допустимая задержка HTTP GET в мс (можно менять под себя)
 MAX_PING_MS = 2500.0
-HTTP_TIMEOUT_SEC = 4.0
+HTTP_TIMEOUT_SEC = 3.0
+MAX_WORKERS = 16
 
 REGION_RULES = [
     (
@@ -80,7 +82,7 @@ def load_sources(path: Path) -> list[str]:
 def fetch_url_text(url: str, timeout: float = 10.0) -> str:
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "Mozilla/5.0 (compatible; CodeVPN-Sync/2.1)"},
+        headers={"User-Agent": "Mozilla/5.0 (compatible; CodeVPN-Sync/2.2)"},
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read().decode("utf-8", errors="ignore")
@@ -103,16 +105,15 @@ def try_decode_base64_blob(text: str) -> str:
 def extract_configs_from_text(text: str) -> list[str]:
     found = []
     for match in CONFIG_URI_RE.findall(text):
-        found.append(match.strip().rstrip(",;]")
+        found.append(match.strip().rstrip(",;]") )
     decoded_b64 = try_decode_base64_blob(text)
     if decoded_b64:
         for match in CONFIG_URI_RE.findall(decoded_b64):
-            found.append(match.strip().rstrip(",;]")
+            found.append(match.strip().rstrip(",;]") )
     return found
 
 
 def parse_host_port_and_label(uri: str) -> tuple[str, int | None, str, str]:
-    """Возвращает (host, port, old_label, probe_url)."""
     low = uri.lower()
     if low.startswith(("http://", "https://")):
         parsed = urllib.parse.urlparse(uri)
@@ -121,13 +122,11 @@ def parse_host_port_and_label(uri: str) -> tuple[str, int | None, str, str]:
         label = urllib.parse.unquote(parsed.fragment or parsed.path.rsplit("/", 1)[-1] or host)
         return host, port, label, uri
 
-    # Для vless://, trojan://, hysteria2:// и др.
     parsed = urllib.parse.urlparse(uri)
     host = parsed.hostname or ""
     port = parsed.port
     label = urllib.parse.unquote(parsed.fragment or "")
 
-    # Если vmess://... в base64-формате
     if low.startswith("vmess://") and not host:
         b64_part = uri[8:].split("?", 1)[0].split("#", 1)[0]
         padded = b64_part + ("=" * ((4 - len(b64_part) % 4) % 4))
@@ -140,32 +139,26 @@ def parse_host_port_and_label(uri: str) -> tuple[str, int | None, str, str]:
         except Exception:
             pass
 
-    probe_host = host
-    if ":" in probe_host and not probe_host.startswith("["):
-        probe_host = f"[{probe_host}]"
+    probe_host = f"[{host}]" if (":" in host and not host.startswith("[")) else host
     probe_url = f"http://{probe_host}:{port}/" if port else f"http://{probe_host}/"
     return host, port, label, probe_url
 
 
 def measure_http_get_ms(probe_url: str, timeout: float = HTTP_TIMEOUT_SEC) -> float | None:
-    """Делает HTTP GET и возвращает время ответа в мс или None при ошибке/таймауте."""
     if not probe_url or probe_url.endswith(":///") or probe_url == "http:///":
         return None
     req = urllib.request.Request(
         probe_url,
         method="GET",
-        headers={"User-Agent": "Mozilla/5.0 (compatible; CodeVPN-Probe/2.1)"},
+        headers={"User-Agent": "Mozilla/5.0 (compatible; CodeVPN-Probe/2.2)"},
     )
     start = time.perf_counter()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             resp.read(64)
-        elapsed_ms = (time.perf_counter() - start) * 1000.0
-        return round(elapsed_ms, 1)
+        return round((time.perf_counter() - start) * 1000.0, 1)
     except urllib.error.HTTPError:
-        # Сервер ответил HTTP-кодом (например 400/404/403) — значит хост жив и HTTP-стек отвечает
-        elapsed_ms = (time.perf_counter() - start) * 1000.0
-        return round(elapsed_ms, 1)
+        return round((time.perf_counter() - start) * 1000.0, 1)
     except Exception:
         return None
 
@@ -184,6 +177,19 @@ def rename_uri(uri: str, new_name: str) -> str:
         base = uri.split("#", 1)[0]
         return f"{base}#{encoded_name}"
     return f"{uri}#{encoded_name}"
+
+
+def _probe_item(item: dict) -> dict | None:
+    ping_ms = measure_http_get_ms(item["probe_url"])
+    if ping_ms is None or ping_ms > MAX_PING_MS:
+        return None
+    region_name, flag = detect_region(f"{item['old_label']} {item['host']} {item['uri']}")
+    return {
+        **item,
+        "ping_ms": ping_ms,
+        "region": region_name,
+        "flag": flag,
+    }
 
 
 def collect_and_rank_configs(sources: list[str]) -> tuple[list[dict], int, int, int]:
@@ -208,7 +214,6 @@ def collect_and_rank_configs(sources: list[str]) -> tuple[list[dict], int, int, 
         else:
             raw_candidates.extend(extract_configs_from_text(item))
 
-    # 1. Выкидываем дубли (по полному хэшу и по связке host:port + протокол)
     seen_full = set()
     seen_endpoints = set()
     deduped = []
@@ -244,26 +249,16 @@ def collect_and_rank_configs(sources: list[str]) -> tuple[list[dict], int, int, 
             }
         )
 
-    # 2. Замеряем HTTP GET и отбираем живые/быстрые
     ranked = []
-    for item in deduped:
-        ping_ms = measure_http_get_ms(item["probe_url"])
-        if ping_ms is None or ping_ms > MAX_PING_MS:
-            continue
-        region_name, flag = detect_region(f"{item['old_label']} {item['host']} {item['uri']}")
-        ranked.append(
-            {
-                **item,
-                "ping_ms": ping_ms,
-                "region": region_name,
-                "flag": flag,
-            }
-        )
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        futures = [pool.submit(_probe_item, item) for item in deduped]
+        for fut in as_completed(futures):
+            res = fut.result()
+            if res is not None:
+                ranked.append(res)
 
-    # Сортируем от самого низкого пинга к более высокому
     ranked.sort(key=lambda x: x["ping_ms"])
 
-    # 3. Красиво переименовываем: "🇪🇺 Европа #1 (45ms)"
     region_counters: dict[str, int] = {}
     for idx, node in enumerate(ranked, start=1):
         reg = node["region"]
@@ -294,7 +289,6 @@ def build_client_bundles(ranked_nodes: list[dict]) -> dict[str, str]:
         *renamed_uris,
     ]
     txt_payload = "\n".join(txt_sections).strip() + "\n"
-
     b64_payload = base64.b64encode("\n".join(renamed_uris).encode("utf-8")).decode("ascii") + "\n"
 
     clash_lines = [
@@ -396,46 +390,4 @@ def update_traffic(
         "last_run_generated_mb": generated_mb,
         "cumulative_generated_mb": round(prev_gen_mb + generated_mb, 4),
         "external_traffic_mb": round(manual_mb, 2),
-        "total_tracked_mb": round(prev_gen_mb + generated_mb + manual_mb, 2),
-    }
-
-    TRAFFIC_JSON.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-    md_lines = [
-        "# Статистика конфигураций и трафика",
-        "",
-        f"- **Последнее обновление:** {state['last_update']}",
-        f"- **Запусков скрипта:** {state['runs_count']}",
-        f"- **Успешно опрошено ссылок:** {state['sources_fetched_ok']}",
-        f"- **Ошибок при опросе ссылок:** {state['sources_fetched_fail']}",
-        f"- **Удалено дублей:** {state['duplicates_dropped']}",
-        f"- **Отобрано серверов по HTTP GET:** {state['active_configs_count']}",
-        f"- **Лучший HTTP-отклик:** {best_ping} мс" if best_ping is not None else "- **Лучший HTTP-отклик:** —",
-        f"- **Сгенерировано данных за запуск:** {state['last_run_generated_mb']} МБ",
-        f"- **Накоплено по генерации подписок:** {state['cumulative_generated_mb']} МБ",
-        f"- **Внешний/ручной трафик (из JSON):** {state['external_traffic_mb']} МБ",
-        f"- **Итого учтено:** {state['total_tracked_mb']} МБ",
-        "",
-    ]
-    TRAFFIC_MD.write_text("\n".join(md_lines), encoding="utf-8")
-    return state
-
-
-def main() -> None:
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    sources = load_sources(RAW_FILE)
-    ranked_nodes, url_ok, url_fail, duplicates_dropped = collect_and_rank_configs(sources)
-    bundles = build_client_bundles(ranked_nodes)
-
-    for filename, content in bundles.items():
-        (OUT_DIR / filename).write_text(content, encoding="utf-8")
-
-    stats = update_traffic(ranked_nodes, bundles, url_ok, url_fail, duplicates_dropped)
-    print(
-        f"Готово. Серверов: {stats['active_configs_count']}, "
-        f"дублей выкинуто: {duplicates_dropped}, лучший пинг: {stats['best_ping_ms']} мс"
-    )
-
-
-if __name__ == "__main__":
-    main()
+        "total_tracked_mb": round(prev_gen_mb + generated
